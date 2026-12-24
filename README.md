@@ -1,3 +1,5 @@
+> **`four-imu` branch:** up to four sensors on one ESP32. See [FOUR_IMUS.md](FOUR_IMUS.md).
+
 # Adafruit BNO08x [![Build Status](https://github.com/adafruit/Adafruit_BNO08x/workflows/Arduino%20Library%20CI/badge.svg)](https://github.com/adafruit/Adafruit_BNO08x/actions)[![Documentation](https://github.com/adafruit/ci-arduino/blob/master/assets/doxygen_badge.svg)](http://adafruit.github.io/Adafruit_BNO08x/html/index.html)
 
 

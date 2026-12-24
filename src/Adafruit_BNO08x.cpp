@@ -38,14 +38,9 @@
 
 #include "Adafruit_BNO08x.h"
 
-static Adafruit_SPIDevice *spi_dev = NULL; ///< Pointer to SPI bus interface
-static int8_t _int_pin, _reset_pin;
-
-static Adafruit_I2CDevice *i2c_dev = NULL; ///< Pointer to I2C bus interface
-static HardwareSerial *uart_dev = NULL;
-
-static sh2_SensorValue_t *_sensor_value = NULL;
-static bool _reset_occurred = false;
+// Pins, bus and flags are kept per sensor in Adafruit_BNO08x_Hal (see the .h
+// file). The functions below get that struct as "self".
+#define HAL (static_cast<Adafruit_BNO08x_Hal *>(self))
 
 static int i2chal_write(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len);
 static int i2chal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
@@ -59,7 +54,7 @@ static int uarthal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
 static void uarthal_close(sh2_Hal_t *self);
 static int uarthal_open(sh2_Hal_t *self);
 
-static bool spihal_wait_for_int(void);
+static bool spihal_wait_for_int(sh2_Hal_t *self);
 static int spihal_write(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len);
 static int spihal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
                        uint32_t *t_us);
@@ -69,7 +64,7 @@ static int spihal_open(sh2_Hal_t *self);
 static uint32_t hal_getTimeUs(sh2_Hal_t *self);
 static void hal_callback(void *cookie, sh2_AsyncEvent_t *pEvent);
 static void sensorHandler(void *cookie, sh2_SensorEvent_t *pEvent);
-static void hal_hardwareReset(void);
+static void hal_hardwareReset(sh2_Hal_t *self);
 
 /**
  * @brief Construct a new Adafruit_BNO08x::Adafruit_BNO08x object
@@ -81,7 +76,7 @@ static void hal_hardwareReset(void);
  *
  * @param reset_pin The arduino pin # connected to the BNO Reset pin
  */
-Adafruit_BNO08x::Adafruit_BNO08x(int8_t reset_pin) { _reset_pin = reset_pin; }
+Adafruit_BNO08x::Adafruit_BNO08x(int8_t reset_pin) { _HAL._reset_pin = reset_pin; }
 
 /**
  * @brief Destroy the Adafruit_BNO08x::Adafruit_BNO08x object
@@ -104,13 +99,13 @@ Adafruit_BNO08x::~Adafruit_BNO08x(void) {
  */
 bool Adafruit_BNO08x::begin_I2C(uint8_t i2c_address, TwoWire *wire,
                                 int32_t sensor_id) {
-  if (i2c_dev) {
-    delete i2c_dev; // remove old interface
+  if (_HAL.i2c_dev) {
+    delete _HAL.i2c_dev; // remove old interface
   }
 
-  i2c_dev = new Adafruit_I2CDevice(i2c_address, wire);
+  _HAL.i2c_dev = new Adafruit_I2CDevice(i2c_address, wire);
 
-  if (!i2c_dev->begin()) {
+  if (!_HAL.i2c_dev->begin()) {
     Serial.println(F("I2C address not found"));
     return false;
   }
@@ -133,7 +128,7 @@ bool Adafruit_BNO08x::begin_I2C(uint8_t i2c_address, TwoWire *wire,
  * @return  true if initialization was successful, otherwise false.
  */
 bool Adafruit_BNO08x::begin_UART(HardwareSerial *serial, int32_t sensor_id) {
-  uart_dev = serial;
+  _HAL.uart_dev = serial;
 
   _HAL.open = uarthal_open;
   _HAL.close = uarthal_close;
@@ -155,20 +150,18 @@ bool Adafruit_BNO08x::begin_UART(HardwareSerial *serial, int32_t sensor_id) {
  */
 bool Adafruit_BNO08x::begin_SPI(uint8_t cs_pin, uint8_t int_pin,
                                 SPIClass *theSPI, int32_t sensor_id) {
-  i2c_dev = NULL;
+  _HAL._int_pin = int_pin;
+  pinMode(_HAL._int_pin, INPUT_PULLUP);
 
-  _int_pin = int_pin;
-  pinMode(_int_pin, INPUT_PULLUP);
-
-  if (spi_dev) {
-    delete spi_dev; // remove old interface
+  if (_HAL.spi_dev) {
+    delete _HAL.spi_dev; // remove old interface
   }
-  spi_dev = new Adafruit_SPIDevice(cs_pin,
+  _HAL.spi_dev = new Adafruit_SPIDevice(cs_pin,
                                    1000000,               // frequency
                                    SPI_BITORDER_MSBFIRST, // bit order
                                    SPI_MODE3,             // data mode
                                    theSPI);
-  if (!spi_dev->begin()) {
+  if (!_HAL.spi_dev->begin()) {
     return false;
   }
 
@@ -191,7 +184,7 @@ bool Adafruit_BNO08x::_init(int32_t sensor_id) {
   hardwareReset();
 
   // Open SH2 interface (also registers non-sensor event handler.)
-  status = sh2_open(&_HAL, hal_callback, NULL);
+  status = sh2_open(&_HAL, hal_callback, &_HAL);
   if (status != SH2_OK) {
     return false;
   }
@@ -200,11 +193,12 @@ bool Adafruit_BNO08x::_init(int32_t sensor_id) {
   memset(&prodIds, 0, sizeof(prodIds));
   status = sh2_getProdIds(&prodIds);
   if (status != SH2_OK) {
+    sh2_close(); // so that begin_...() can be tried again
     return false;
   }
 
   // Register sensor listener
-  sh2_setSensorCallback(sensorHandler, NULL);
+  sh2_setSensorCallback(sensorHandler, &_HAL);
 
   return true;
 }
@@ -213,7 +207,7 @@ bool Adafruit_BNO08x::_init(int32_t sensor_id) {
  * @brief Reset the device using the Reset pin
  *
  */
-void Adafruit_BNO08x::hardwareReset(void) { hal_hardwareReset(); }
+void Adafruit_BNO08x::hardwareReset(void) { hal_hardwareReset(&_HAL); }
 
 /**
  * @brief Check if a reset has occured
@@ -221,8 +215,8 @@ void Adafruit_BNO08x::hardwareReset(void) { hal_hardwareReset(); }
  * @return true: a reset has occured false: no reset has occoured
  */
 bool Adafruit_BNO08x::wasReset(void) {
-  bool x = _reset_occurred;
-  _reset_occurred = false;
+  bool x = _HAL._reset_occurred;
+  _HAL._reset_occurred = false;
 
   return x;
 }
@@ -235,13 +229,17 @@ bool Adafruit_BNO08x::wasReset(void) {
  * @return false: No new report available to fill
  */
 bool Adafruit_BNO08x::getSensorEvent(sh2_SensorValue_t *value) {
-  _sensor_value = value;
-
   value->timestamp = 0;
 
-  sh2_service();
+  if (!sh2_select(&_HAL))
+    return false; // not started
 
-  if (value->timestamp == 0 && value->sensorId != SH2_GYRO_INTEGRATED_RV) {
+  _HAL._sensor_value = value;
+  _HAL._new_event = false;
+  sh2_service();
+  _HAL._sensor_value = NULL; // value may not exist after this call
+
+  if (!_HAL._new_event) {
     // no new events
     return false;
   }
@@ -259,7 +257,10 @@ bool Adafruit_BNO08x::getSensorEvent(sh2_SensorValue_t *value) {
  */
 bool Adafruit_BNO08x::enableReport(sh2_SensorId_t sensorId,
                                    uint32_t interval_us) {
-  static sh2_SensorConfig_t config;
+  sh2_SensorConfig_t config;
+
+  if (!sh2_select(&_HAL))
+    return false; // not started
 
   // These sensor options are disabled or not used in most cases
   config.changeSensitivityEnabled = false;
@@ -288,7 +289,7 @@ static int i2chal_open(sh2_Hal_t *self) {
   uint8_t softreset_pkt[] = {5, 0, 1, 0, 1};
   bool success = false;
   for (uint8_t attempts = 0; attempts < 5; attempts++) {
-    if (i2c_dev->write(softreset_pkt, 5)) {
+    if (HAL->i2c_dev->write(softreset_pkt, 5)) {
       success = true;
       break;
     }
@@ -311,7 +312,7 @@ static int i2chal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
   // uint8_t *pBufferOrig = pBuffer;
 
   uint8_t header[4];
-  if (!i2c_dev->read(header, 4)) {
+  if (!HAL->i2c_dev->read(header, 4)) {
     return 0;
   }
 
@@ -328,7 +329,7 @@ static int i2chal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
   Serial.println(len);
   */
 
-  size_t i2c_buffer_max = i2c_dev->maxBufferSize();
+  size_t i2c_buffer_max = HAL->i2c_dev->maxBufferSize();
 
   if (packet_size > len) {
     // packet wouldn't fit in our buffer
@@ -351,7 +352,7 @@ static int i2chal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
     // Serial.print("Reading from I2C: "); Serial.println(read_size);
     // Serial.print("Remaining to read: "); Serial.println(cargo_remaining);
 
-    if (!i2c_dev->read(i2c_buffer, read_size)) {
+    if (!HAL->i2c_dev->read(i2c_buffer, read_size)) {
       return 0;
     }
 
@@ -387,7 +388,7 @@ static int i2chal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
 }
 
 static int i2chal_write(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len) {
-  size_t i2c_buffer_max = i2c_dev->maxBufferSize();
+  size_t i2c_buffer_max = HAL->i2c_dev->maxBufferSize();
 
   /*
   Serial.print("I2C HAL write packet size: ");
@@ -397,7 +398,7 @@ static int i2chal_write(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len) {
   */
 
   uint16_t write_size = min(i2c_buffer_max, len);
-  if (!i2c_dev->write(pBuffer, write_size)) {
+  if (!HAL->i2c_dev->write(pBuffer, write_size)) {
     return 0;
   }
 
@@ -409,18 +410,18 @@ static int i2chal_write(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len) {
 
 static int uarthal_open(sh2_Hal_t *self) {
   // Serial.println("UART HAL open");
-  uart_dev->begin(3000000);
+  HAL->uart_dev->begin(3000000);
 
   // flush input
-  while (uart_dev->available()) {
-    uart_dev->read();
+  while (HAL->uart_dev->available()) {
+    HAL->uart_dev->read();
     yield();
   }
 
   // send a software reset
   uint8_t softreset_pkt[] = {0x7E, 1, 5, 0, 1, 0, 1, 0x7E};
   for (int i = 0; i < sizeof(softreset_pkt); i++) {
-    uart_dev->write(softreset_pkt[i]);
+    HAL->uart_dev->write(softreset_pkt[i]);
     delay(1);
   }
 
@@ -429,7 +430,7 @@ static int uarthal_open(sh2_Hal_t *self) {
 
 static void uarthal_close(sh2_Hal_t *self) {
   // Serial.println("UART HAL close");
-  uart_dev->end();
+  HAL->uart_dev->end();
 }
 
 static int uarthal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
@@ -443,10 +444,10 @@ static int uarthal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
   while (1) {
     yield();
 
-    if (!uart_dev->available()) {
+    if (!HAL->uart_dev->available()) {
       continue;
     }
-    c = uart_dev->read();
+    c = HAL->uart_dev->read();
     // Serial.print(c, HEX); Serial.print(", ");
     if (c == 0x7E) {
       break;
@@ -454,13 +455,13 @@ static int uarthal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
   }
 
   // read protocol id
-  while (uart_dev->available() < 2) {
+  while (HAL->uart_dev->available() < 2) {
     yield();
   }
-  c = uart_dev->read();
+  c = HAL->uart_dev->read();
   // Serial.print(c, HEX); Serial.print(", ");
   if (c == 0x7E) {
-    c = uart_dev->read();
+    c = HAL->uart_dev->read();
     // Serial.print(c, HEX); Serial.print(", ");
     if (c != 0x01) {
       return 0;
@@ -472,20 +473,20 @@ static int uarthal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
   while (true) {
     yield();
 
-    if (!uart_dev->available()) {
+    if (!HAL->uart_dev->available()) {
       continue;
     }
-    c = uart_dev->read();
+    c = HAL->uart_dev->read();
     // Serial.print(c, HEX); Serial.print(", ");
     if (c == 0x7E) {
       break;
     }
     if (c == 0x7D) {
       // escape!
-      while (!uart_dev->available()) {
+      while (!HAL->uart_dev->available()) {
         continue;
       }
-      c = uart_dev->read();
+      c = HAL->uart_dev->read();
       c ^= 0x20;
     }
     pBuffer[packet_size] = c;
@@ -513,24 +514,24 @@ static int uarthal_write(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len) {
   // Serial.println(len);
 
   // start byte
-  uart_dev->write(0x7E);
+  HAL->uart_dev->write(0x7E);
   delay(1);
   // protocol id
-  uart_dev->write(0x01);
+  HAL->uart_dev->write(0x01);
   delay(1);
 
   for (int i = 0; i < len; i++) {
     c = pBuffer[i];
     if ((c == 0x7E) || (c == 0x7D)) {
-      uart_dev->write(0x7D); // control
+      HAL->uart_dev->write(0x7D); // control
       delay(1);
       c ^= 0x20;
     }
-    uart_dev->write(c);
+    HAL->uart_dev->write(c);
     delay(1);
   }
   // end byte
-  uart_dev->write(0x7E);
+  HAL->uart_dev->write(0x7E);
 
   return len;
 }
@@ -541,20 +542,20 @@ static int uarthal_write(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len) {
 static int spihal_open(sh2_Hal_t *self) {
   // Serial.println("SPI HAL open");
 
-  spihal_wait_for_int();
+  spihal_wait_for_int(self);
 
   return 0;
 }
 
-static bool spihal_wait_for_int(void) {
+static bool spihal_wait_for_int(sh2_Hal_t *self) {
   for (int i = 0; i < 500; i++) {
-    if (!digitalRead(_int_pin))
+    if (!digitalRead(HAL->_int_pin))
       return true;
     // Serial.print(".");
     delay(1);
   }
   // Serial.println("Timed out!");
-  hal_hardwareReset();
+  hal_hardwareReset(self);
 
   return false;
 }
@@ -569,11 +570,11 @@ static int spihal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
 
   uint16_t packet_size = 0;
 
-  if (!spihal_wait_for_int()) {
+  if (!spihal_wait_for_int(self)) {
     return 0;
   }
 
-  if (!spi_dev->read(pBuffer, 4, 0x00)) {
+  if (!HAL->spi_dev->read(pBuffer, 4, 0x00)) {
     return 0;
   }
 
@@ -594,11 +595,11 @@ static int spihal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
     return 0;
   }
 
-  if (!spihal_wait_for_int()) {
+  if (!spihal_wait_for_int(self)) {
     return 0;
   }
 
-  if (!spi_dev->read(pBuffer, packet_size, 0x00)) {
+  if (!HAL->spi_dev->read(pBuffer, packet_size, 0x00)) {
     return 0;
   }
 
@@ -609,11 +610,11 @@ static int spihal_write(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len) {
   // Serial.print("SPI HAL write packet size: ");
   // Serial.println(len);
 
-  if (!spihal_wait_for_int()) {
+  if (!spihal_wait_for_int(self)) {
     return 0;
   }
 
-  spi_dev->write(pBuffer, len);
+  HAL->spi_dev->write(pBuffer, len);
 
   return len;
 }
@@ -621,16 +622,16 @@ static int spihal_write(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len) {
 /**************************************** HAL interface
  * ***********************************************************/
 
-static void hal_hardwareReset(void) {
-  if (_reset_pin != -1) {
+static void hal_hardwareReset(sh2_Hal_t *self) {
+  if (HAL->_reset_pin != -1) {
     // Serial.println("BNO08x Hardware reset");
 
-    pinMode(_reset_pin, OUTPUT);
-    digitalWrite(_reset_pin, HIGH);
+    pinMode(HAL->_reset_pin, OUTPUT);
+    digitalWrite(HAL->_reset_pin, HIGH);
     delay(10);
-    digitalWrite(_reset_pin, LOW);
+    digitalWrite(HAL->_reset_pin, LOW);
     delay(10);
-    digitalWrite(_reset_pin, HIGH);
+    digitalWrite(HAL->_reset_pin, HIGH);
     delay(10);
   }
 }
@@ -642,23 +643,29 @@ static uint32_t hal_getTimeUs(sh2_Hal_t *self) {
 }
 
 static void hal_callback(void *cookie, sh2_AsyncEvent_t *pEvent) {
+  sh2_Hal_t *self = (sh2_Hal_t *)cookie;
   // If we see a reset, set a flag so that sensors will be reconfigured.
   if (pEvent->eventId == SH2_RESET) {
     // Serial.println("Reset!");
-    _reset_occurred = true;
+    HAL->_reset_occurred = true;
   }
 }
 
 // Handle sensor events.
 static void sensorHandler(void *cookie, sh2_SensorEvent_t *event) {
+  sh2_Hal_t *self = (sh2_Hal_t *)cookie;
   int rc;
+
+  if (HAL->_sensor_value == NULL)
+    return; // arrived while no getSensorEvent() was waiting for it
 
   // Serial.println("Got an event!");
 
-  rc = sh2_decodeSensorEvent(_sensor_value, event);
+  rc = sh2_decodeSensorEvent(HAL->_sensor_value, event);
   if (rc != SH2_OK) {
     Serial.println("BNO08x - Error decoding sensor event");
-    _sensor_value->timestamp = 0;
+    HAL->_sensor_value->timestamp = 0;
     return;
   }
+  HAL->_new_event = true;
 }

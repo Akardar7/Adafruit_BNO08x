@@ -34,6 +34,27 @@
   9 ///< The number of current options for the activity classifier
 
 /*!
+ *    @brief  The link to one sensor: every Adafruit_BNO08x object has its own,
+ *            so several sensors can run at once.
+ */
+struct Adafruit_BNO08x_Hal : public sh2_Hal_t {
+  Adafruit_SPIDevice *spi_dev = NULL; ///< Pointer to SPI bus interface
+  Adafruit_I2CDevice *i2c_dev = NULL; ///< Pointer to I2C bus interface
+  HardwareSerial *uart_dev = NULL;    ///< Pointer to UART interface
+  int8_t _int_pin = -1;               ///< INT pin, SPI only
+  int8_t _reset_pin = -1;             ///< Reset pin, -1 if not connected
+  sh2_SensorValue_t *_sensor_value = NULL; ///< Where a new reading goes
+  bool _reset_occurred = false;            ///< Set when the sensor restarts
+  bool _new_event = false;                 ///< Set when a reading arrives
+
+  /*! @brief Frees its place for another sensor */
+  ~Adafruit_BNO08x_Hal() {
+    if (sh2_select(this))
+      sh2_close();
+  }
+};
+
+/*!
  *    @brief  Class that stores state and functions for interacting with
  *            the BNO08x 9-DOF Orientation IMU Fusion Breakout
  */
@@ -60,7 +81,7 @@ public:
 protected:
   virtual bool _init(int32_t sensor_id);
 
-  sh2_Hal_t
+  Adafruit_BNO08x_Hal
       _HAL; ///< The struct representing the SH2 Hardware Abstraction Layer
 };
 
